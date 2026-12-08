@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 from src.db import DB_PATH, get_connection
@@ -14,6 +15,8 @@ class ConversationState:
     slots: Dict[str, Any] = field(default_factory=dict)
     pending_action: Optional[Dict[str, Any]] = None
     pending_memory_consent: Optional[Dict[str, Any]] = None
+    pending_forget: Optional[Dict[str, Any]] = None  # shared-fact deletion awaiting Yes
+    last_executed_step: int = -1                     # step of the last executed change
     step_count: int = 0
 
     def to_json(self) -> str:
@@ -28,6 +31,33 @@ def estimate_tokens(text: str) -> int:
     if not text:
         return 0
     return max(1, len(text) // 4)
+
+
+# Household-level facts; everything else is private.
+SHARED_KEYS = {"home_address", "membership_plan"}
+# Cannot be erased through chat.
+PROTECTED_KEYS = {"membership_plan"}
+# Collapse free-form model keys so an update replaces the old value.
+_KEY_RULES = [("pickup", "pickup_time"), ("groomer", "preferred_groomer"), ("address", "home_address"),
+              ("reminder", "reminder_channel"), ("plan", "membership_plan")]
+
+
+def normalize_key(key: str) -> str:
+    k = re.sub(r"[^a-z0-9]+", "_", (key or "").lower()).strip("_")
+    for needle, canonical in _KEY_RULES:
+        if needle in k:
+            return canonical
+    return k
+
+
+def scrub_conversation(history: List[Dict[str, str]], summary: str, needles: List[str]) -> Tuple[List[Dict[str, str]], str]:
+    """Drop turns/summary that mention a forgotten value or key (stored and live history)."""
+    needles = [n.lower() for n in needles if n and len(n) >= 3]
+    if not needles:
+        return history, summary
+    kept = [t for t in history if not any(n in t.get("content", "").lower() for n in needles)]
+    clean_summary = "" if any(n in (summary or "").lower() for n in needles) else (summary or "")
+    return kept, clean_summary
 
 
 class MemoryManager:
@@ -187,6 +217,9 @@ class MemoryManager:
         fact_value: str,
         session_date: str,
     ) -> str:
+        fact_key = normalize_key(fact_key)
+        if fact_key in SHARED_KEYS:
+            scope = "shared"
         conn = get_connection(self.db_path)
         cur = conn.cursor()
         target_member = None if scope == "shared" else member_id
@@ -223,41 +256,44 @@ class MemoryManager:
         conn.close()
         return f"Saved ({scope}) {fact_key} = '{fact_value}'."
 
-    def forget_ltm_fact(self, account_id: str, member_id: str, keyword: str) -> int:
+    def find_ltm_facts(self, account_id: str, member_id: str, key: str) -> List[Dict[str, Any]]:
+        """Visible facts (shared + own private) with this normalised key."""
+        wanted = normalize_key(key)
+        return [r for r in self.retrieve_ltm(account_id, member_id, top_k=500) if normalize_key(r["fact_key"]) == wanted]
+
+    def forget_ltm_fact(self, account_id: str, member_id: str, key: str, include_shared: bool = False) -> Dict[str, Any]:
+        """Delete matching facts from facts, the account address and saved chats. Shared facts only with include_shared=True."""
+        wanted = normalize_key(key)
         conn = get_connection(self.db_path)
         cur = conn.cursor()
-        like_pat = f"%{keyword.lower()}%"
         cur.execute(
             """
-            DELETE FROM ltm_facts
-            WHERE account_id = ?
-              AND (scope = 'shared' OR (scope = 'private' AND member_id = ?))
-              AND (LOWER(fact_key) LIKE ? OR LOWER(fact_value) LIKE ?)
+            SELECT fact_id, scope, fact_key, fact_value FROM ltm_facts
+            WHERE account_id = ? AND (scope = 'shared' OR (scope = 'private' AND member_id = ?))
             """,
-            (account_id, member_id, like_pat, like_pat),
-        )
-        deleted_count = cur.rowcount
-
-        cur.execute(
-            "SELECT session_id, history_json, summary_text FROM conversation_sessions WHERE account_id = ? AND member_id = ?",
             (account_id, member_id),
         )
-        for row in cur.fetchall():
-            hist = json.loads(row["history_json"])
-            cleaned_hist = [
-                turn for turn in hist if keyword.lower() not in turn.get("content", "").lower()
-            ]
-            cleaned_summary = (
-                "" if keyword.lower() in (row["summary_text"] or "").lower() else (row["summary_text"] or "")
-            )
-            cur.execute(
-                "UPDATE conversation_sessions SET history_json = ?, summary_text = ? WHERE session_id = ?",
-                (json.dumps(cleaned_hist), cleaned_summary, row["session_id"]),
-            )
+        targets = [dict(r) for r in cur.fetchall() if normalize_key(r["fact_key"]) == wanted]
+        targets = [t for t in targets if (t["scope"] == "private" or include_shared) and normalize_key(t["fact_key"]) not in PROTECTED_KEYS]
+        values = [t["fact_value"] for t in targets]
+        for t in targets:
+            cur.execute("DELETE FROM ltm_facts WHERE fact_id = ?", (t["fact_id"],))
+        shared_removed = any(t["scope"] == "shared" for t in targets)
+        if shared_removed and wanted == "home_address":
+            cur.execute("UPDATE family_accounts SET shared_address = '' WHERE account_id = ?", (account_id,))  # second copy of the address
 
+        needles = values + ([key] if targets else [])
+        if targets:
+            if shared_removed:   # shared facts can appear in any member's chats
+                cur.execute("SELECT session_id, history_json, summary_text FROM conversation_sessions WHERE account_id = ?", (account_id,))
+            else:
+                cur.execute("SELECT session_id, history_json, summary_text FROM conversation_sessions WHERE account_id = ? AND member_id = ?", (account_id, member_id))
+            for row in cur.fetchall():
+                hist, summ = scrub_conversation(json.loads(row["history_json"]), row["summary_text"] or "", needles)
+                cur.execute("UPDATE conversation_sessions SET history_json = ?, summary_text = ? WHERE session_id = ?", (json.dumps(hist), summ, row["session_id"]))
         conn.commit()
         conn.close()
-        return deleted_count
+        return {"removed": len(targets), "values": values, "needles": needles, "shared_removed": shared_removed}
 
     def describe_memory_for_member(self, account_id: str, member_id: str) -> str:
         facts = self.retrieve_ltm(account_id, member_id, top_k=20)
@@ -308,11 +344,20 @@ class MemoryManager:
 
         ltm_budget = int(rem_for_mem * 0.35)
         if estimate_tokens(ltm_text) > ltm_budget:
-            ltm_lines = ltm_text.splitlines()
-            while ltm_lines and estimate_tokens("\n".join(ltm_lines)) > ltm_budget:
-                removed = ltm_lines.pop()
-                trimmed_items.append(f"ltm_tail:{removed[:30]}")
-            ltm_text = "\n".join(ltm_lines)
+            try:
+                # ltm_text is one JSON line: drop the lowest-ranked facts, not the whole line.
+                ltm_obj = json.loads(ltm_text)
+                facts = ltm_obj.get("ltm_facts", [])
+                while facts and estimate_tokens(json.dumps(ltm_obj, ensure_ascii=False)) > ltm_budget:
+                    removed = facts.pop()
+                    trimmed_items.append(f"ltm_fact:{removed.get('fact_key', '?')}")
+                ltm_text = json.dumps(ltm_obj, ensure_ascii=False)
+            except ValueError:
+                ltm_lines = ltm_text.splitlines()
+                while ltm_lines and estimate_tokens("\n".join(ltm_lines)) > ltm_budget:
+                    removed = ltm_lines.pop()
+                    trimmed_items.append(f"ltm_tail:{removed[:30]}")
+                ltm_text = "\n".join(ltm_lines)
 
         stm_budget = max(80, rem_for_mem - estimate_tokens(ltm_text))
         if estimate_tokens(stm_text) > stm_budget:

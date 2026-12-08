@@ -36,8 +36,12 @@ class AgentTurnOutput(BaseModel):
     slot_id: Optional[str] = None
     booking_id: Optional[str] = None
     memory_scope: Optional[Literal["shared", "private"]] = None
-    memory_key: Optional[str] = None
-    memory_value: Optional[str] = None
+    memory_key: Optional[str] = Field(
+        None,
+        description="snake_case key. Prefer: reminder_channel, preferred_groomer, pickup_time, home_address, membership_plan, shampoo_preference, allergy_note. "
+        "Reuse the same key when a preference changes so the new value replaces the old one.",
+    )
+    memory_value: Optional[str] = Field(None, description="The preference itself (e.g. 'morning'), never true/false.")
     missing_fields: List[str] = Field(default_factory=list)
     tool_to_call: Optional[
         Literal[
@@ -65,9 +69,7 @@ def validate_business_rules(parsed: AgentTurnOutput, session_date: str) -> Optio
     if parsed.preferred_date and parsed.preferred_date < session_date:
         return f"Business rule error: preferred_date ({parsed.preferred_date}) cannot be earlier than current session_date ({session_date})."
 
-    if parsed.tool_to_call in {"book_grooming", "reschedule_grooming", "cancel_grooming"} and not parsed.requires_confirmation:
-        if parsed.intent != "confirm_action":
-            return f"Safety rule error: calling mutating tool '{parsed.tool_to_call}' requires customer confirmation first."
+    # The confirmation gate is enforced in ServiceMateAgent, not by a model flag.
 
     if parsed.route == "out_of_scope" and parsed.tool_to_call is not None:
         return "Policy error: out_of_scope requests must never invoke domain tools."

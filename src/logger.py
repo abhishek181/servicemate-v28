@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 from datetime import datetime, timezone
@@ -111,3 +112,17 @@ class TelemetryLogger:
             "latency_ms": round(latency_ms, 2),
         }
         self.log_event("tool_call", session_id, account_id, member_id, payload, test_case_id)
+
+
+# Send the SDK's thought_signature warnings to a file instead of the console.
+def _route_sdk_warnings_to_file() -> None:
+    os.makedirs(LOG_DIR, exist_ok=True)
+    handler = logging.FileHandler(os.path.join(LOG_DIR, "sdk_warnings.log"), encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+    sdk_logger = logging.getLogger("google_genai.types")
+    if not any(isinstance(h, logging.FileHandler) for h in sdk_logger.handlers):
+        sdk_logger.addHandler(handler)
+    sdk_logger.propagate = False
+
+
+_route_sdk_warnings_to_file()
