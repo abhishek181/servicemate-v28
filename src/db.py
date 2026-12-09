@@ -1,3 +1,4 @@
+import datetime as dt
 import os
 import sqlite3
 
@@ -132,7 +133,7 @@ def init_db(db_path: str = DB_PATH, reset: bool = False) -> None:
             "INSERT INTO grooming_slots VALUES (?, ?, ?, ?, ?, ?)",
             [
                 ("SLOT_01", "2026-11-20", "10:00", 120, "Ananya", 0),
-                ("SLOT_02", "2026-11-20", "10:30", 60, "Vikram", 0),
+                ("SLOT_02", "2026-11-20", "10:30", 60, "Vikram", 1),   # held by BK_9002
                 ("SLOT_03", "2026-11-20", "14:00", 120, "Ananya", 0),
                 ("SLOT_04", "2026-11-21", "11:00", 60, "Vikram", 1),
                 ("SLOT_05", "2026-11-21", "15:00", 120, "Ananya", 0),
@@ -140,6 +141,16 @@ def init_db(db_path: str = DB_PATH, reset: bool = False) -> None:
             ],
         )
 
+        # Generated slots for other dates (no Mondays); the fixed test dates are skipped.
+        d = dt.date(2026, 11, 15)
+        fixed_days = {"2026-11-20", "2026-11-21", "2026-11-22"}
+        generated = []
+        while d <= dt.date(2026, 12, 31):
+            if d.weekday() != 0 and d.isoformat() not in fixed_days:
+                for start, mins, groomer in [("10:00", 120, "Ananya"), ("12:30", 60, "Vikram"), ("14:00", 120, "Ananya"), ("16:00", 60, "Vikram")]:
+                    generated.append((f"SLOT_{d:%Y%m%d}_{start.replace(':', '')}", d.isoformat(), start, mins, groomer, 0))
+            d += dt.timedelta(days=1)
+        cur.executemany("INSERT INTO grooming_slots VALUES (?, ?, ?, ?, ?, ?)", generated)
         cur.executemany(
             "INSERT INTO bookings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
