@@ -56,3 +56,27 @@ python3 run_experiments.py    # live experiment suite against the configured Gem
 ## Logs
 `logs/servicemate_run.jsonl` holds every LLM call (tokens including thinking tokens, latency, status) and tool call; PII is scrubbed. `logs/sdk_warnings.log` holds the Gemini SDK's own warnings
 (`thought_signature` notices) so they do not clutter the console; it is not part of the run telemetry.
+
+## Running the experiments (for the report)
+```bash
+python3 run_experiments.py --list                                   # the suites and their settings
+python3 run_experiments.py --suites FINAL_V2_REACT --repeat 2 --pause 3                      # first command: no --append, it starts a new log
+python3 run_experiments.py --suites V1_FEW_HARD,V1_ZERO_HARD,V2_FEW_HARD,V2_ZERO_HARD --repeat 2 --pause 3 --append
+python3 run_experiments.py --suites REACT_MULTISTEP,LINEAR_MULTISTEP --repeat 3 --pause 3 --append
+python3 run_experiments.py --suites TEMP_0_3_HARD,TEMP_0_7_HARD --repeat 1 --pause 3 --append
+python3 run_experiments.py --suites SECONDARY_MODEL_HARD --repeat 1 --pause 5 --append
+python3 scripts/summarize_results.py --out results/summary.md       # the tables used in the report
+python3 scripts/stm_compare.py                                      # Task 4(b): short-term memory strategies (offline, no model calls)
+python3 scripts/budget_compare.py                                   # Task 4(e): token-budget overflow strategies (offline, no model calls)
+```
+* `config/prices.json` holds the Google list prices used for the cost tables (source page and date are inside the file). Update it if you use other models.
+* On `429` or `503` errors raise `--pause` and rerun that suite later with `--append`. A call that gives up counts as a failed case.
+* `scripts/stm_compare.py` and `scripts/budget_compare.py` make no model calls, so they write nothing to the log. Run them from the repository root.
+* Compared suites use the same cases: the four prompt suites (v1/v2 x few-shot/zero-shot) and `V2_FEW_HARD` / `SECONDARY_MODEL_HARD` / `TEMP_*` run the 13 hard cases; the two multi-step suites run the same 5 cases.
+  `SECONDARY_MODEL_HARD` needs `SECONDARY_MODEL` in `.env` to be a different model from `PRIMARY_MODEL` (otherwise it is skipped).
+* A case passes when the expected keyword is in the reply and every `expected_db` check holds (`keyword_scope: "any"` accepts the keyword in any reply).
+* `--append` keeps the log and results file, so a long session can be split over several runs (rate limits). Without it both files are replaced.
+* The log (`logs/servicemate_run.jsonl`) has one line per model call (model, temperature, prompt version and mode, attempt, tokens including thinking tokens, latency, status and error kind),
+  tool call, prompt budget (token share of each prompt part and what was cut), memory event (scope and key, never the value), and one `run_config` line per run.
+  `results/experiments.json` has the per-case outcome and the environment (library versions, git commit, time).
+* The committed log and results file are not edited. They cover several sessions (the suites above were run in separate sessions with `--append`); the commit used is in the environment block of `results/summary.md`.

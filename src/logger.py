@@ -1,7 +1,10 @@
+import importlib.metadata
 import json
 import logging
 import os
+import platform
 import re
+import subprocess
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -112,6 +115,39 @@ class TelemetryLogger:
             "latency_ms": round(latency_ms, 2),
         }
         self.log_event("tool_call", session_id, account_id, member_id, payload, test_case_id)
+
+    def log_run_config(self, label: str, config: Dict[str, Any]) -> None:
+        """One line per experiment run with every setting, so each number in the report traces back to a configuration."""
+        self.log_event("run_config", "-", "-", "-", dict(config, label=label), label)
+
+
+def environment_snapshot() -> Dict[str, Any]:
+    """Where and with what an experiment ran (library versions, git commit, time)."""
+    def package(name: str) -> str:
+        try:
+            return importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            return "not installed"
+
+    def git(*args: str) -> str:
+        try:
+            out = subprocess.run(["git", *args], capture_output=True, text=True, timeout=5)
+            return out.stdout.strip() if out.returncode == 0 else "unknown"
+        except (OSError, subprocess.SubprocessError):
+            return "unknown"
+
+    status = git("status", "--porcelain", "--untracked-files=no")
+    return {
+        "utc_time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "google_genai": package("google-genai"),
+        "pydantic": package("pydantic"),
+        "python_dotenv": package("python-dotenv"),
+        "git_commit": git("rev-parse", "HEAD"),
+        "git_uncommitted_changes": None if status == "unknown" else status != "",
+    }
+
 
 
 # Send the SDK's thought_signature warnings to a file instead of the console.

@@ -10,7 +10,7 @@ from google.genai import types
 from pydantic import ValidationError
 
 from src.logger import TelemetryLogger
-from src.memory import SHARED_KEYS, ConversationState, MemoryManager, normalize_key, scrub_conversation
+from src.memory import SHARED_KEYS, ConversationState, MemoryManager, estimate_tokens, normalize_key, scrub_conversation
 from src.schemas import AgentTurnOutput, validate_business_rules
 from src.tools import MUTATING_TOOLS, SERVICE_PRICES, GroomingTools
 
@@ -92,6 +92,8 @@ class ServiceMateAgent:
         total_budget: int = 4000,
         use_faq_router: bool = True,
         mode: str = "react",
+        temperature: float = 0.0,
+        api_backoff_s: float = 10.0,
         logger: Optional[TelemetryLogger] = None,
         memory: Optional[MemoryManager] = None,
         tools: Optional[GroomingTools] = None,
@@ -107,9 +109,23 @@ class ServiceMateAgent:
         self.total_budget = total_budget
         self.use_faq_router = use_faq_router
         self.mode = mode
+        self.temperature = temperature
+        self.api_backoff_s = api_backoff_s
         self.logger = logger or TelemetryLogger()
         self.memory = memory or MemoryManager()
         self.tools = tools or GroomingTools()
+
+    def config_snapshot(self) -> Dict[str, Any]:
+        return {
+            "model": self.model_name, "prompt_version": self.prompt_version, "prompting_mode": self.prompting_mode,
+            "stm_strategy": self.stm_strategy, "window_k": self.window_k, "ltm_ranking": self.ltm_ranking,
+            "budget_strategy": self.budget_strategy, "total_budget": self.total_budget,
+            "use_faq_router": self.use_faq_router, "mode": self.mode, "temperature": self.temperature,
+        }
+
+    def _common_fields(self, attempt: int) -> Dict[str, Any]:
+        """Fields written on every model-call log line."""
+        return {"attempt": attempt, "prompt_version": self.prompt_version, "prompting_mode": self.prompting_mode, "mode": self.mode}
 
     def _load_system_prompt(self, session_date: str, account_id: str, member_id: str, member_name: str) -> str:
         path = os.path.join("prompts", f"system_{self.prompt_version}.txt")
@@ -184,7 +200,7 @@ class ServiceMateAgent:
                         completion_tokens=c_tok,
                         latency_ms=latency_ms,
                         status="RULE_FAILED",
-                        extra={"error": rule_error},
+                        extra={"error": rule_error, **self._common_fields(attempt)},
                         test_case_id=test_case_id,
                     )
                     if attempt < max_retries:
@@ -209,13 +225,22 @@ class ServiceMateAgent:
                     completion_tokens=c_tok,
                     latency_ms=latency_ms,
                     status="SUCCESS",
-                    extra={"intent": parsed.intent, "tool": parsed.tool_to_call, "thinking_tokens": think_tok},
+                    extra={"intent": parsed.intent, "tool": parsed.tool_to_call, "thinking_tokens": think_tok,
+                           "recovered": attempt > 0, **self._common_fields(attempt)},
                     test_case_id=test_case_id,
                 )
                 return parsed
 
             except (ValidationError, json.JSONDecodeError, Exception) as exc:
                 latency_ms = (time.perf_counter() - t0) * 1000
+                if isinstance(exc, (ValidationError, json.JSONDecodeError)):
+                    kind = "schema"
+                elif "503" in str(exc):
+                    kind = "http_503"
+                elif "429" in str(exc):
+                    kind = "http_429"
+                else:
+                    kind = "other"
                 self.logger.log_llm_call(
                     state.session_id,
                     state.account_id,
@@ -227,12 +252,15 @@ class ServiceMateAgent:
                     completion_tokens=0,
                     latency_ms=latency_ms,
                     status="PARSE_ERROR",
-                    extra={"error": str(exc)[:180]},
+                    extra={"error": str(exc)[:180], "error_kind": kind, **self._common_fields(attempt)},
                     test_case_id=test_case_id,
                 )
                 if attempt < max_retries:
-                    time.sleep(2 * (attempt + 1))
-                    current_prompt += f"\n\n[SCHEMA_ERROR]: {str(exc)[:180]}. Return valid JSON matching AgentTurnOutput."
+                    if kind in ("http_503", "http_429"):
+                        time.sleep(self.api_backoff_s * (attempt + 1))      # overloaded or rate limited: wait longer, same prompt
+                    else:
+                        time.sleep(2 * (attempt + 1))
+                        current_prompt += f"\n\n[SCHEMA_ERROR]: {str(exc)[:180]}. Return valid JSON matching AgentTurnOutput."
                 else:
                     return AgentTurnOutput(
                         thought="Safe fallback after max schema retries.",
@@ -374,6 +402,8 @@ class ServiceMateAgent:
         if answer is not None and state.pending_memory_consent:
             mem_req = state.pending_memory_consent
             state.pending_memory_consent = None
+            self.logger.log_event("memory_consent_resolved", session_id, account_id, member_id,
+                                  {"accepted": answer == "yes", "scope": mem_req["scope"], "key": mem_req["key"]}, test_case_id)
             if answer == "yes":
                 reply = self.memory.upsert_ltm_fact(
                     account_id=account_id,
@@ -407,6 +437,16 @@ class ServiceMateAgent:
             overflow_strategy=self.budget_strategy,
         )
         budget_meta["stm_dropped_turns"] = dropped_turns
+        cut: Dict[str, int] = {}
+        for item in budget_meta["trimmed"]:      # counts only: the trimmed text itself must not reach the log
+            cut[item.split(":")[0]] = cut.get(item.split(":")[0], 0) + 1
+        self.logger.log_event("prompt_budget", session_id, account_id, member_id, {
+            "strategy": budget_meta["strategy"], "total_budget": self.total_budget,
+            "tokens_before": {"system": estimate_tokens(sys_prompt), "state": estimate_tokens(state_text),
+                              "long_term_memory": estimate_tokens(ltm_text), "short_term_memory": estimate_tokens(stm_text),
+                              "user_message": estimate_tokens(user_message)},
+            "tokens_after": budget_meta["prompt_tokens_est"], "cut": cut, "stm_dropped_turns": dropped_turns,
+        }, test_case_id)
 
         # 5. ReAct Loop (Think -> Act -> Observe -> Repeat) vs Linear Baseline
         max_steps = 1 if self.mode == "linear_baseline" else 4
@@ -425,7 +465,7 @@ class ServiceMateAgent:
                 step_prompt,
                 state,
                 stage=f"{self.mode}_step_{step + 1}",
-                temperature=0.0,
+                temperature=self.temperature,
                 test_case_id=test_case_id,
             )
             trace.append(f"step_{step+1}:{decision.intent}:{decision.tool_to_call or 'no_tool'}")
@@ -472,6 +512,7 @@ class ServiceMateAgent:
                 if scope == "shared" and key not in SHARED_KEYS and not HOUSEHOLD_RX.search(user_message):
                     scope = "private"
                 state.pending_memory_consent = {"scope": scope, "key": key, "value": decision.memory_value}
+                self.logger.log_event("memory_consent_requested", session_id, account_id, member_id, {"scope": scope, "key": key}, test_case_id)
                 who = "your private profile" if scope == "private" else "the shared household profile (visible to everyone on this account)"
                 final_reply = (
                     f"Before I save this to {who} ({key}: '{decision.memory_value}'), "

@@ -1,0 +1,9 @@
+{
+  "_note": "USD per 1,000,000 tokens, paid tier, standard text prices from https://aistudio.google.com/docs/pricing, read on 2026-12-10. Output price includes thinking tokens.",
+  "models": {
+    "gemini-3.5-flash-lite": {"input_per_1m": 0.30, "output_per_1m": 2.50, "as_of": "2026-12-10"},
+    "gemini-3.1-flash-lite": {"input_per_1m": 0.25, "output_per_1m": 1.50, "as_of": "2026-12-10"},
+    "gemini-3.8-flash": {"input_per_1m": 0.75, "output_per_1m": 3.75, "as_of": "2026-12-10"},
+    "gemini-3.6-flash": {"input_per_1m": 0.75, "output_per_1m": 3.75, "as_of": "2026-12-10"}
+  }
+}
