@@ -6,7 +6,6 @@
 |---|---|
 | utc_time | 2026-12-10T18:44:27+00:00 |
 | python | 3.9.6 |
-| platform | macOS-26.7.3-arm64-arm-64bit |
 | google_genai | 1.47.0 |
 | pydantic | 2.13.5 |
 | python_dotenv | 1.2.1 |
